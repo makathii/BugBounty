@@ -21,6 +21,18 @@ index 01194bd..280e1d6 100644
  EMAIL_VERIFICATION_HOURS=24
  # Encrypts 2FA secrets. Required while DEBUG is off. Keep it safe: losing it
  # means every user has to enrol 2FA again.
+diff --git a/Backend/Backend/e2e_settings.py b/Backend/Backend/e2e_settings.py
+index ead8786..5f742be 100644
+--- a/Backend/Backend/e2e_settings.py
++++ b/Backend/Backend/e2e_settings.py
+@@ -34,3 +34,7 @@ SECURE_HSTS_SECONDS = 0
+ 
+ # No key management here; secrets are encrypted with a derived key (L8).
+ MFA_ENCRYPTION_KEY_REQUIRED = False
++
++# Plain http: the __Host-/__Secure- prefixes (G10) need Secure cookies, which are switched off above.
++JWT_AUTH_COOKIE = "bb_access"
++JWT_AUTH_REFRESH_COOKIE = "bb_refresh_token"
 diff --git a/Backend/Backend/settings.py b/Backend/Backend/settings.py
 index 9991887..35aba22 100644
 --- a/Backend/Backend/settings.py
@@ -386,7 +398,7 @@ index d21ecd9..edb4e41 100644
              validate_extension(f.name);
              validate_size(f.size)
 diff --git a/Backend/seed_demo.py b/Backend/seed_demo.py
-index 00e6f66..27f1fbe 100644
+index 00e6f66..5f52605 100644
 --- a/Backend/seed_demo.py
 +++ b/Backend/seed_demo.py
 @@ -16,6 +16,12 @@ from users.models import Profile
@@ -402,6 +414,21 @@ index 00e6f66..27f1fbe 100644
  researcher_g, _ = Group.objects.get_or_create(name="Researcher")
  owner_g, _ = Group.objects.get_or_create(name="ProgramOwner")
  triager_g, _ = Group.objects.get_or_create(name="Triager")
+@@ -207,10 +213,12 @@ if dup_source:
+ # intentionally vulnerable apps so researchers know what to attack.
+ from programs.models import Scope
+ 
++# The old entry pointed at localhost:3000, which is this platform's own frontend.
++Scope.objects.filter(program=p_web, target="localhost:3000").delete()
+ Scope.objects.update_or_create(
+-    program=p_web, target="localhost:3000",
++    program=p_web, target="localhost:5002",
+     defaults=dict(target_type="web_application", is_in_scope=True,
+-                  description="Practice target #1 — the vulnerable web shop (local)."),
++                  description="Practice target #1 — Acme Shop, the vulnerable web shop (local, targets/acme-shop)."),
+ )
+ Scope.objects.update_or_create(
+     program=p_api, target="localhost:5001",
 diff --git a/Backend/tests/conftest.py b/Backend/tests/conftest.py
 index 2bdab42..cca3efd 100644
 --- a/Backend/tests/conftest.py
@@ -643,10 +670,10 @@ index 0000000..c898c90
 +    assert not User.objects.filter(username="admin").exists()
 diff --git a/Backend/tests/security/test_open_findings_fixed.py b/Backend/tests/security/test_open_findings_fixed.py
 new file mode 100644
-index 0000000..917ce6e
+index 0000000..7d488cc
 --- /dev/null
 +++ b/Backend/tests/security/test_open_findings_fixed.py
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,255 @@
 +"""Regression tests for the findings fixed after the sprint 5 review: N2-N5, N8-N11, N16-N18."""
 +from datetime import timedelta
 +from unittest.mock import MagicMock
@@ -863,6 +890,45 @@ index 0000000..917ce6e
 +    resp = client_for(user).get("/api/users/profile/")
 +    assert resp.status_code == 200
 +    assert "no-store" in resp.headers["Cache-Control"]
++
++
++# Duplicate submissions reveal nothing about the other report --------------------------------------
++@pytest.fixture
++def dup_world():
++    owner = make_company("acme")
++    program = make_program(owner)
++    first = make_user("firstfinder", "Researcher")
++    original = BugReport.objects.create(
++        title="SQL injection in the payment search", description="Union based injection in the search box " * 3,
++        reporter=first, program=program, affected_url="https://app.example/search", severity="high")
++    return {"program": program, "first": first, "original": original, "second": make_user("latecomer", "Researcher")}
++
++
++def test_duplicate_hints_to_a_researcher_carry_no_details(dup_world):
++    payload = {"title": "SQL injection in the payment search", "description": "Union based injection in the search box " * 3,
++               "program": dup_world["program"].id, "affected_url": "https://app.example/search"}
++    client = client_for(dup_world["second"])
++    check = client.post("/api/reports/check_duplicates/", payload, format="json")
++    assert check.status_code == 200 and check.json() == {"has_duplicates": True}
++    created = client.post("/api/reports/", {**payload, "severity": "high"}, format="json")
++    assert created.status_code == 201
++    body = created.content.decode()
++    assert created.json()["possible_duplicate"] is True
++    assert "firstfinder" not in body and str(dup_world["original"].id) not in {str(created.json().get("duplicate_of"))}
++
++
++def test_marked_duplicate_does_not_name_the_original_to_the_reporter(dup_world):
++    triager = make_user("tri", "Triager")
++    dup = BugReport.objects.create(title="Another injection in payment search", description="d" * 60,
++                                   reporter=dup_world["second"], program=dup_world["program"],
++                                   affected_url="https://app.example/search")
++    resp = client_for(triager).post(f"/api/reports/{dup.id}/mark_as_duplicate/",
++                                    {"duplicate_of": dup_world["original"].id, "duplicate_reason": "same bug"}, format="json")
++    assert resp.status_code == 200, resp.content
++    seen = client_for(dup_world["second"]).get(f"/api/reports/{dup.id}/")
++    assert seen.status_code == 200
++    assert "firstfinder" not in seen.content.decode()
++    assert client_for(dup_world["second"]).get(f"/api/reports/{dup_world['original'].id}/").status_code == 404
 diff --git a/Backend/tests/security/test_tokens_in_body.py b/Backend/tests/security/test_tokens_in_body.py
 index 785e238..376a1b0 100644
 --- a/Backend/tests/security/test_tokens_in_body.py
@@ -2271,12 +2337,35 @@ index 06b0a57..a8ec345 100644
                                  I agree to the{' '}
                                  <a href="/terms" target="_blank" rel="noopener noreferrer">
 diff --git a/Frontend/src/services/api.js b/Frontend/src/services/api.js
-index 409c6a8..1644a7c 100644
+index 409c6a8..72d6cb6 100644
 --- a/Frontend/src/services/api.js
 +++ b/Frontend/src/services/api.js
-@@ -93,6 +93,11 @@ export const authAPI = {
+@@ -44,7 +44,10 @@ api.interceptors.response.use(
+     async (error) => {
+         const original = error.config;
+ 
+-        if (error.response?.status === 401 && !original._retry) {
++        // A 401 from the token endpoints themselves (wrong password, dead refresh token) is an answer, not an
++        // expired session: let the caller show it instead of refreshing or reloading /login.
++        const isTokenCall = (original?.url || '').startsWith('/token/');
++        if (error.response?.status === 401 && !original._retry && !isTokenCall) {
+             original._retry = true;
+ 
+             try {
+@@ -85,14 +88,20 @@ api.interceptors.response.use(
+ // ---------------------------------------------------------------------------
+ 
+ export const authAPI = {
+-    login:                (data) => api.post('/token/', data),
++    // withCredentials on login: the tokens arrive as cookies (H7), which a cross-origin response may only set with it.
++    login:                (data) => api.post('/token/', data, { withCredentials: true }),
+     refreshToken:         (data) => api.post('/token/refresh/', data),
+     register:             (data) => api.post('/users/register/', data),
+     getProfile:           ()     => api.get('/users/profile/'),
+     updateProfile:        (data) => api.patch('/users/profile/', data),
      getGroups:            ()     => api.get('/users/groups/'),
-     logout:               (data) => api.post('/users/logout/', data),
+-    logout:               (data) => api.post('/users/logout/', data),
++    logout:               (data) => api.post('/users/logout/', data, { withCredentials: true }),
      verifyEmail:          (token)=> api.get(`/users/verify-email/${token}/`),
 +    requestPasswordReset: (email) => api.post('/users/password-reset/', { email }),
 +    confirmPasswordReset: (data) => api.post('/users/password-reset/confirm/', data),
@@ -2317,7 +2406,7 @@ index c7e99e8..283ae23 100644
    redis:
      # Production: more headroom, survives host reboots like the other services.
 diff --git a/docker-compose.yml b/docker-compose.yml
-index ea86c89..93cbff4 100644
+index ea86c89..b6658bb 100644
 --- a/docker-compose.yml
 +++ b/docker-compose.yml
 @@ -65,7 +65,7 @@ services:
@@ -2337,11 +2426,44 @@ index ea86c89..93cbff4 100644
      container_name: bugbounty-frontend
      ports:
        - "3000:3000"
+@@ -101,6 +102,19 @@ services:
+       - bugbounty-network
+     restart: on-failure
+ 
++  # Intentionally vulnerable target #1 for the "Acme Web Security" program.
++  # LOCAL ONLY — bound to 127.0.0.1, no real data. See targets/acme-shop/.
++  target-acme-shop:
++    build:
++      context: ./targets/acme-shop
++      dockerfile: Dockerfile
++    container_name: bugbounty-target-acme-shop
++    ports:
++      - "127.0.0.1:5002:5000"
++    networks:
++      - bugbounty-network
++    restart: on-failure
++
+   # Intentionally vulnerable target #2 for the "TechFlow API Security" program.
+   # LOCAL ONLY — bound to 127.0.0.1, no real data. See targets/techflow-api/.
+   target-techflow:
+diff --git a/docs/DEMO_SCRIPT.md b/docs/DEMO_SCRIPT.md
+index f7b51ad..52ed59a 100644
+--- a/docs/DEMO_SCRIPT.md
++++ b/docs/DEMO_SCRIPT.md
+@@ -15,7 +15,7 @@ Autor: Ali-Cem Kiziltan · Stand: 02.11.2026 · Zieldauer: 6–8 Minuten
+ |---|---|---|---|---|
+ | 1 | Startseite | – | Home, Rollen (Researcher/Company/Triager) | „Eine Bug-Bounty-Plattform verbindet Unternehmen mit Sicherheitsforschern.“ |
+ | 2 | Registrierung + E-Mail | Researcher | Register, Verifizierungslink aus der Konsole | „Neue Forscher verifizieren ihre E-Mail, bevor sie einreichen dürfen.“ |
+-| 3 | Programme durchsuchen | nova | Programmliste, Scope (localhost:3000 und localhost:5001) | „Jedes Programm definiert seinen Scope – hier unsere zwei Übungsziele.“ |
++| 3 | Programme durchsuchen | nova | Programmliste, Scope (localhost:5002 und localhost:5001) | „Jedes Programm definiert seinen Scope – hier unsere zwei Übungsziele.“ |
+ | 4 | Lücke finden | nova | TechFlow-Ziel: IDOR/SQLi kurz im Terminal, Flag kopieren | „Ich teste das Zahlungs-API-Ziel und finde eine SQL-Injection.“ |
+ | 5 | Report einreichen | nova | Formular: Titel, Scope-URL, Typ, Schritte, CVSS, Datei-Upload | „Der Report verlangt Scope-URL, Schweregrad und einen Nachweis.“ |
+ | 6 | Triage | triager (2FA) | Triage-Dashboard, Report zuweisen, Status ändern | „Das Triage-Team bewertet, weist zu und vergibt eine Prämie.“ |
 diff --git a/docs/DEPLOYMENT_CHECKLIST.md b/docs/DEPLOYMENT_CHECKLIST.md
-index eeb233f..f5afa47 100644
+index eeb233f..9c2eafc 100644
 --- a/docs/DEPLOYMENT_CHECKLIST.md
 +++ b/docs/DEPLOYMENT_CHECKLIST.md
-@@ -4,7 +4,7 @@ Work Items **#427 Deployment checklist & validation**, **#428 Production deploym
+@@ -4,14 +4,14 @@ Work Items **#427 Deployment checklist & validation**, **#428 Production deploym
  Autor: Ali-Cem Kiziltan · Stand: 02.11.2026 · Automatisierung: `deploy/deploy.sh`, `azure-pipelines.yml`
  
  ## A. Vor dem Deployment (#427)
@@ -2350,6 +2472,14 @@ index eeb233f..f5afa47 100644
  - [ ] Frontend baut ohne Fehler (`npm run build`)
  - [ ] CI-Pipeline auf dem Release-Commit grün
  - [ ] `DJANGO_DEBUG=False`, `ALLOWED_HOSTS`, HTTPS-Variablen in der Ziel-`.env` gesetzt
+ - [ ] Secrets in der Variable Group hinterlegt (kein Secret im Repo)
+ - [ ] Datenbank-Backup vorhanden (`pg_dump`)
+ - [ ] Release-Tag `vX.Y.Z` gesetzt
+-- [ ] Zielprogramme (`target-techflow`) NICHT öffentlich exponiert (nur 127.0.0.1)
++- [ ] Zielprogramme (`target-techflow`, `target-acme-shop`) NICHT öffentlich exponiert (nur 127.0.0.1)
+ 
+ ## B. Produktions-Deployment (#428)
+ 1. Backup ziehen (automatisch in `deploy.sh`).
 @@ -41,3 +41,10 @@ ssh <server>
  cd /opt/bugbounty
  IMAGE_TAG=<vorheriger-tag> docker compose up -d --no-deps backend frontend
@@ -2525,3 +2655,259 @@ index a317093..358e036 100644
          return self._tokens[username]
  
      def get(self, username, path):
+diff --git a/e2e/test_auth.py b/e2e/test_auth.py
+index d577578..08c438a 100644
+--- a/e2e/test_auth.py
++++ b/e2e/test_auth.py
+@@ -11,8 +11,6 @@ def test_researcher_logs_in_and_out(browser, accounts):
+     browser.url_contains("/login")
+ 
+ 
+-@pytest.mark.xfail(strict=True, reason="Frontend bug: the axios 401 interceptor treats the failed login as an "
+-                                       "expired session and reloads /login, so the error message is never shown.")
+ def test_wrong_password_shows_error_and_stays_on_login(browser, accounts):
+     browser.login(accounts["researcher"], password="definitely-wrong")
+     browser.css(".error-message")
+diff --git a/targets/acme-shop/Dockerfile b/targets/acme-shop/Dockerfile
+new file mode 100644
+index 0000000..5cc72fc
+--- /dev/null
++++ b/targets/acme-shop/Dockerfile
+@@ -0,0 +1,9 @@
++FROM python:3.12-slim
++WORKDIR /app
++COPY requirements.txt .
++RUN pip install --no-cache-dir -r requirements.txt
++COPY app.py .
++ENV ACME_HOST=0.0.0.0 ACME_PORT=5000 ACME_DB=/tmp/acme.db
++EXPOSE 5000
++# Fresh database on every container start, so every researcher gets the same state.
++CMD ["sh", "-c", "python -c 'import app; app.init_db()' && python app.py"]
+diff --git a/targets/acme-shop/README.md b/targets/acme-shop/README.md
+new file mode 100644
+index 0000000..0395d49
+--- /dev/null
++++ b/targets/acme-shop/README.md
+@@ -0,0 +1,23 @@
++# Acme Shop – Zielprogramm 1
++
++Absichtlich verwundbarer Web-Shop für das Demo-Programm **„Acme Web Security“** der BugBounty-Plattform.
++Researcher testen ihn wie ein echtes Ziel und reichen Funde als Report auf der Plattform ein.
++
++> **Nur lokal betreiben.** Im Compose-File an `127.0.0.1:5002` gebunden, keine echten Daten.
++
++## Starten
++```bash
++docker compose up -d target-acme-shop
++# oder allein
++cd targets/acme-shop && pip install -r requirements.txt && python -c "import app; app.init_db()" && python app.py
++```
++Shop: http://localhost:5002/ · Jeder Containerstart setzt die Datenbank zurück (lokal ohne Docker: Port 5002).
++
++## Für Researcher
++- **Scope:** `localhost:5002` (Shop, Suche, `/api/`)
++- **Beweis:** Jede Lücke liefert ein Flag im Format `AS{...}`. Flag in den Report kopieren.
++- **Regeln:** kein DoS, keine Angriffe auf andere Dienste, nur dieses Ziel.
++
++## Für das Team
++- Lösungen und Fixes: [`SOLUTIONS.md`](SOLUTIONS.md) (nur für Triager, nicht an Researcher geben)
++- Exploit-Tests: `cd targets/acme-shop && pytest -q` – stellen sicher, dass alle vier Lücken ausnutzbar bleiben.
+diff --git a/targets/acme-shop/SOLUTIONS.md b/targets/acme-shop/SOLUTIONS.md
+new file mode 100644
+index 0000000..a757b1a
+--- /dev/null
++++ b/targets/acme-shop/SOLUTIONS.md
+@@ -0,0 +1,14 @@
++# Acme Shop – Lösungen (nur Triager)
++
++| ID | Lücke | Ort | CVSS 3.1 (Vorschlag) | Flag |
++|---|---|---|---|---|
++| VULN-01 | SQL-Injection | `GET /api/products?category=` | 7.5 High (`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`) | `AS{un10n_s3l3ct_th3_c4t4l0g}` |
++| VULN-02 | Reflektiertes XSS | `GET /search?q=` | 6.1 Medium (`AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N`) | `AS{r3fl3ct3d_s34rch_t3rm}` (Cookie `shop_flag`) |
++| VULN-03 | IDOR | `GET /api/orders/<id>` | 6.5 Medium (`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`) | `AS{0rd3rs_4r3_n0t_pr1v4t3}` (Bestellung 3) |
++| VULN-04 | Preis vom Client | `POST /api/checkout` | 7.5 High (`AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N`) | `AS{cl13nt_s1d3_pr1c3s}` |
++
++## Ausnutzung und Fix
++1. **SQLi:** `category=x' UNION SELECT 1, value, name, 0 FROM secrets --`. Fix: parametrisierte Abfrage (`WHERE category = ?`).
++2. **XSS:** `q=<script>alert(document.cookie)</script>`. Fix: Ausgabe escapen (Template-Engine mit Autoescape), Cookie `HttpOnly`, CSP.
++3. **IDOR:** `/api/orders/3` ohne Anmeldung. Fix: Anmeldung verlangen und `customer` mit dem Benutzer vergleichen (sonst 404).
++4. **Preis:** `{"items":[{"id":1,"price":0.01,"qty":1}]}`. Fix: Preis serverseitig aus `products` lesen, Client-Wert ignorieren.
+diff --git a/targets/acme-shop/app.py b/targets/acme-shop/app.py
+new file mode 100644
+index 0000000..4be4cfa
+--- /dev/null
++++ b/targets/acme-shop/app.py
+@@ -0,0 +1,112 @@
++"""
++Acme Shop – an INTENTIONALLY VULNERABLE web shop, practice target for the BugBounty platform's
++demo program "Acme Web Security".
++
++!!! DO NOT DEPLOY PUBLICLY. Bind to 127.0.0.1 only. Contains no real data. !!!
++
++Every vulnerability is marked  # VULN-<n>  and explained, with its fix, in SOLUTIONS.md (triagers only).
++Each one reveals a flag AS{...} as proof of exploitation.
++"""
++import os
++import sqlite3
++
++from flask import Flask, g, jsonify, make_response, request
++
++DB_PATH = os.environ.get("ACME_DB", os.path.join(os.path.dirname(__file__), "acme.db"))
++
++FLAGS = {
++    "sqli": "AS{un10n_s3l3ct_th3_c4t4l0g}",
++    "xss": "AS{r3fl3ct3d_s34rch_t3rm}",
++    "idor": "AS{0rd3rs_4r3_n0t_pr1v4t3}",
++    "price": "AS{cl13nt_s1d3_pr1c3s}",
++}
++
++app = Flask(__name__)
++
++
++def db():
++    if "db" not in g:
++        g.db = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
++        g.db.row_factory = sqlite3.Row
++    return g.db
++
++
++@app.teardown_appcontext
++def close_db(_exc):
++    conn = g.pop("db", None)
++    if conn is not None:
++        conn.close()
++
++
++def init_db(path=None):
++    conn = sqlite3.connect(path or DB_PATH)
++    conn.executescript("""
++    DROP TABLE IF EXISTS products; DROP TABLE IF EXISTS orders; DROP TABLE IF EXISTS secrets;
++    CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, category TEXT, price REAL);
++    CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT, total REAL, note TEXT);
++    CREATE TABLE secrets (name TEXT, value TEXT);
++    """)
++    conn.executemany("INSERT INTO products VALUES (?,?,?,?)", [
++        (1, "Laptop Pro 14", "computers", 1499.00), (2, "USB-C Cable", "accessories", 9.90),
++        (3, "Noise-cancelling Headphones", "audio", 249.00), (4, "Mechanical Keyboard", "accessories", 119.00),
++    ])
++    conn.executemany("INSERT INTO orders VALUES (?,?,?,?)", [
++        (1, "alice", 9.90, "Please leave at the door"),
++        (2, "bob", 119.00, ""),
++        (3, "carol", 249.00, FLAGS["idor"]),  # VULN-03: reachable by anyone who guesses the id
++    ])
++    conn.execute("INSERT INTO secrets VALUES ('catalog_flag', ?)", (FLAGS["sqli"],))
++    conn.commit()
++    conn.close()
++
++
++@app.get("/")
++def index():
++    return "<h1>Acme Shop</h1><p>Try /search?q=laptop or /api/products?category=audio</p>"
++
++
++@app.get("/api/products")
++def products():
++    category = request.args.get("category", "")
++    # VULN-01: SQL injection - the category is pasted into the query.
++    query = f"SELECT id, name, category, price FROM products WHERE category = '{category}'"
++    try:
++        rows = db().execute(query).fetchall()
++    except sqlite3.Error as exc:
++        return jsonify({"error": str(exc)}), 500
++    return jsonify([dict(r) for r in rows])
++
++
++@app.get("/search")
++def search():
++    term = request.args.get("q", "")
++    # VULN-02: reflected XSS - the term is echoed into the page without escaping.
++    resp = make_response(f"<h2>Results for {term}</h2><p>No products found.</p>")
++    resp.headers["Content-Type"] = "text/html; charset=utf-8"
++    resp.set_cookie("shop_flag", FLAGS["xss"])  # readable from script: not HttpOnly
++    return resp
++
++
++@app.get("/api/orders/<int:order_id>")
++def order(order_id):
++    # VULN-03: IDOR - no check that the order belongs to the caller (there is no login at all).
++    row = db().execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
++    return (jsonify(dict(row)), 200) if row else (jsonify({"error": "not found"}), 404)
++
++
++@app.post("/api/checkout")
++def checkout():
++    data = request.get_json(silent=True) or {}
++    total = 0.0
++    for item in data.get("items", []):
++        # VULN-04: the unit price comes from the client instead of the products table.
++        total += float(item.get("price", 0)) * int(item.get("qty", 1))
++    body = {"total": round(total, 2), "status": "paid"}
++    expensive = {i["id"] for i in data.get("items", []) if i.get("id") == 1}
++    if expensive and total < 1.0:
++        body["flag"] = FLAGS["price"]
++    return jsonify(body)
++
++
++if __name__ == "__main__":
++    app.run(host=os.environ.get("ACME_HOST", "127.0.0.1"), port=int(os.environ.get("ACME_PORT", "5002")))
+diff --git a/targets/acme-shop/requirements.txt b/targets/acme-shop/requirements.txt
+new file mode 100644
+index 0000000..ba5e990
+--- /dev/null
++++ b/targets/acme-shop/requirements.txt
+@@ -0,0 +1,2 @@
++Flask==3.0.3
++pytest==8.3.5
+diff --git a/targets/acme-shop/tests/test_vulnerabilities.py b/targets/acme-shop/tests/test_vulnerabilities.py
+new file mode 100644
+index 0000000..a03ce4f
+--- /dev/null
++++ b/targets/acme-shop/tests/test_vulnerabilities.py
+@@ -0,0 +1,47 @@
++"""Exploit tests: every planted vulnerability must stay exploitable (this is a practice target)."""
++import os
++import sys
++
++import pytest
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
++import app as shop  # noqa: E402
++
++
++@pytest.fixture
++def client(tmp_path):
++    shop.DB_PATH = str(tmp_path / "acme.db")
++    shop.init_db()
++    return shop.app.test_client()
++
++
++def test_sqli_reveals_the_catalog_flag(client):
++    payload = "x' UNION SELECT 1, value, name, 0 FROM secrets --"
++    rows = client.get("/api/products", query_string={"category": payload}).get_json()
++    assert any(shop.FLAGS["sqli"] in str(r) for r in rows)
++
++
++def test_normal_category_filter_works(client):
++    rows = client.get("/api/products", query_string={"category": "audio"}).get_json()
++    assert [r["name"] for r in rows] == ["Noise-cancelling Headphones"]
++
++
++def test_reflected_xss_and_script_readable_cookie(client):
++    resp = client.get("/search", query_string={"q": "<script>alert(1)</script>"})
++    assert b"<script>alert(1)</script>" in resp.data
++    cookie = resp.headers.get("Set-Cookie", "")
++    assert shop.FLAGS["xss"] in cookie and "HttpOnly" not in cookie
++
++
++def test_idor_reads_someone_elses_order(client):
++    assert client.get("/api/orders/3").get_json()["note"] == shop.FLAGS["idor"]
++
++
++def test_client_side_price_buys_a_laptop_for_a_cent(client):
++    resp = client.post("/api/checkout", json={"items": [{"id": 1, "price": 0.01, "qty": 1}]})
++    assert resp.get_json()["flag"] == shop.FLAGS["price"]
++
++
++def test_honest_checkout_gets_no_flag(client):
++    resp = client.post("/api/checkout", json={"items": [{"id": 1, "price": 1499.0, "qty": 1}]})
++    assert "flag" not in resp.get_json()
