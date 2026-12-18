@@ -1,0 +1,1062 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index f90ecb0..36d2410 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -37,4 +37,4 @@ jobs:
+     needs: [backend, frontend]
+     steps:
+       - uses: actions/checkout@v4
+-      - run: echo "DJANGO_SECRET_KEY=ci-only-not-secret" > .env && docker compose build backend frontend
++      - run: echo "DJANGO_SECRET_KEY=ci-only-not-secret" > .env && docker compose build backend frontend && docker build --target prod Frontend
+diff --git a/Backend/.env.example b/Backend/.env.example
+index 01194bd..280e1d6 100644
+--- a/Backend/.env.example
++++ b/Backend/.env.example
+@@ -34,7 +34,7 @@ NUM_PROXIES=0
+ # Public address of the React app (links in e-mails, OAuth redirects).
+ FRONTEND_URL=https://bugbounty.example.com
+ # Keep True until the frontend uses cookie authentication, then set False.
+-AUTH_TOKENS_IN_BODY=True
++AUTH_TOKENS_IN_BODY=False
+ EMAIL_VERIFICATION_HOURS=24
+ # Encrypts 2FA secrets. Required while DEBUG is off. Keep it safe: losing it
+ # means every user has to enrol 2FA again.
+diff --git a/Backend/Backend/settings.py b/Backend/Backend/settings.py
+index 9991887..c83c2cb 100644
+--- a/Backend/Backend/settings.py
++++ b/Backend/Backend/settings.py
+@@ -161,6 +161,7 @@ MIDDLEWARE = [
+     'django.contrib.messages.middleware.MessageMiddleware',
+     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+     'audit.middleware.AuditLogMiddleware',
++    'core.no_store.NoStoreAPIMiddleware',
+ ]
+ 
+ CORS_ALLOWED_ORIGINS = [
+@@ -196,6 +197,9 @@ SIMPLE_JWT = {
+     "JTI_CLAIM": "jti",
+ }
+ 
++# N17: a login session ends this long after sign-in, however often the refresh token is rotated.
++SESSION_ABSOLUTE_LIFETIME = timedelta(days=int(os.environ.get('SESSION_ABSOLUTE_LIFETIME_DAYS', '30')))
++
+ # =============================================================================
+ # JWT cookie configuration
+ # =============================================================================
+@@ -217,7 +221,7 @@ JWT_AUTH_REFRESH_COOKIE_PATH = "/api/token/refresh/"
+ JWT_AUTH_CSRF_ENFORCED = True
+ # Also return the tokens in the login/refresh response bodies. Stays True until
+ # the React app uses the cookies plus X-CSRFToken; then flip the default.
+-AUTH_TOKENS_IN_BODY = os.environ.get('AUTH_TOKENS_IN_BODY', 'True') == 'True'
++AUTH_TOKENS_IN_BODY = os.environ.get('AUTH_TOKENS_IN_BODY', 'False') == 'True'
+ 
+ # =============================================================================
+ # OAuth client login (GitHub / Google / GitLab)
+@@ -414,6 +418,10 @@ AUTH_PASSWORD_VALIDATORS = [
+     },
+     {
+         'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
++        'OPTIONS': {'min_length': 12},
++    },
++    {
++        'NAME': 'users.validators.MaximumLengthValidator',
+     },
+     {
+         'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
+@@ -479,12 +487,14 @@ IPWARE_TRUSTED_PROXY_COUNT = REST_FRAMEWORK['NUM_PROXIES']
+ # Content Security Policy (django-csp 4.x API)
+ # Content Security Policy (django-csp 4.x)
+ 
++from csp.constants import NONCE, SELF  # N11: the constant, not the literal text 'nonce-{nonce}'
++
+ CONTENT_SECURITY_POLICY = {
+     "DIRECTIVES": {
+         "default-src": ["'self'"],
+ 
+-        "script-src": ["'self'", "'nonce-{nonce}'"],
+-        "style-src": ["'self'", "'nonce-{nonce}'"],
++        "script-src": [SELF, NONCE],
++        "style-src": [SELF, NONCE],
+ 
+         "img-src": ["'self'", "data:", "blob:"],
+         "font-src": ["'self'"],
+@@ -529,6 +539,8 @@ MEDIA_URL = "/media/"                         # we will NOT serve MEDIA_URL publ
+ 
+ # 10 MB per file
+ MAX_UPLOAD_SIZE = 10 * 1024 * 1024
++# N18: attachments per report.
++MAX_ATTACHMENTS_PER_REPORT = int(os.environ.get('MAX_ATTACHMENTS_PER_REPORT', '10'))
+ 
+ # allowlist by extension + MIME
+ ALLOWED_FILE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".pdf", ".txt", ".zip"}
+diff --git a/Backend/core/no_store.py b/Backend/core/no_store.py
+new file mode 100644
+index 0000000..931c8b0
+--- /dev/null
++++ b/Backend/core/no_store.py
+@@ -0,0 +1,13 @@
++"""N15: API responses carry personal or vulnerability data, so browsers and proxies must not keep them."""
++
++
++class NoStoreAPIMiddleware:
++    def __init__(self, get_response):
++        self.get_response = get_response
++
++    def __call__(self, request):
++        response = self.get_response(request)
++        if request.path.startswith('/api/') and 'Cache-Control' not in response:
++            response['Cache-Control'] = 'no-store, max-age=0'
++            response['Pragma'] = 'no-cache'
++        return response
+diff --git a/Backend/programs/serializers.py b/Backend/programs/serializers.py
+index ca493d8..b8bea13 100644
+--- a/Backend/programs/serializers.py
++++ b/Backend/programs/serializers.py
+@@ -232,6 +232,21 @@ class ProgramUpdateSerializer(ProgramCreateSerializer):
+             raise serializers.ValidationError(
+                 f"Cannot transition from '{instance.status}' to '{value}'."
+             )
++        # N9: going live through PATCH needs the same checks as POST .../activate/.
++        if value == 'active' and instance.status != 'active':
++            from .models import Company
++            from .permissions import _is_admin
++            request = self.context.get('request')
++            if request is not None and not _is_admin(request.user) and not Company.objects.filter(
++                user=instance.company, is_verified=True
++            ).exists():
++                raise serializers.ValidationError(
++                    'Your company profile must be verified before a program can be activated.'
++                )
++            if not instance.scopes.filter(is_in_scope=True).exists():
++                raise serializers.ValidationError(
++                    'Program must have at least one in-scope target before activation.'
++                )
+         return value
+ 
+ 
+diff --git a/Backend/programs/views.py b/Backend/programs/views.py
+index b6d0442..243dab6 100644
+--- a/Backend/programs/views.py
++++ b/Backend/programs/views.py
+@@ -484,6 +484,16 @@ class ProgramApplicationViewSet(viewsets.ModelViewSet):
+             )
+         serializer.save(program=program, researcher=self.request.user)
+ 
++    def destroy(self, request, *args, **kwargs):
++        # N4: only a pending application can be withdrawn; a decided one stays as a record.
++        application = self.get_object()
++        if application.status != 'pending':
++            return Response(
++                {"error": "Only a pending application can be withdrawn."},
++                status=status.HTTP_400_BAD_REQUEST,
++            )
++        return super().destroy(request, *args, **kwargs)
++
+     @action(detail=True, methods=['post'])
+     def approve(self, request, pk=None, program_pk=None):
+         application = self.get_object()
+diff --git a/Backend/reports/serializers.py b/Backend/reports/serializers.py
+index cec9a9f..d978076 100644
+--- a/Backend/reports/serializers.py
++++ b/Backend/reports/serializers.py
+@@ -273,6 +273,18 @@ class BugReportCreateSerializer(serializers.ModelSerializer):
+             raise serializers.ValidationError("Description is too long, must be no more than 5000 characters.")
+         return value
+ 
++    def _limit_text(self, value, label, limit=5000):
++        # N18: the model fields are unbounded text; cap what a report may store.
++        if value and len(value) > limit:
++            raise serializers.ValidationError(f"{label} is too long, must be no more than {limit} characters.")
++        return value
++
++    def validate_steps_to_reproduce(self, value):
++        return self._limit_text(value, "Steps to reproduce")
++
++    def validate_impact(self, value):
++        return self._limit_text(value, "Impact", 2000)
++
+     def validate_severity(self, value):
+         validate_severities=[choice[0] for choice in BugReport.SEVERITY_CHOICES]
+         if value not in validate_severities:
+diff --git a/Backend/reports/views.py b/Backend/reports/views.py
+index d21ecd9..edb4e41 100644
+--- a/Backend/reports/views.py
++++ b/Backend/reports/views.py
+@@ -278,7 +278,6 @@ New bug report has been submitted:
+ Title: {report.title}
+ Reporter: {report.reporter.username}
+ Severity: {report.severity}
+-Description: {report.description[:200]}...
+ 
+ View and manage at: {settings.BACKEND_PUBLIC_URL.rstrip('/')}/admin/reports/bugreport/{report.id}/
+             """
+@@ -437,6 +436,11 @@ View and manage at: {settings.BACKEND_PUBLIC_URL.rstrip('/')}/admin/reports/bugr
+         f = request.data.get("file")
+         if not f:
+             return Response({"detail": "No file"}, status=400)
++        if report.attachments.count() >= settings.MAX_ATTACHMENTS_PER_REPORT:
++            return Response(
++                {"detail": f"A report can have at most {settings.MAX_ATTACHMENTS_PER_REPORT} attachments."},
++                status=400,
++            )
+         try:
+             validate_extension(f.name);
+             validate_size(f.size)
+diff --git a/Backend/tests/conftest.py b/Backend/tests/conftest.py
+index 2bdab42..cca3efd 100644
+--- a/Backend/tests/conftest.py
++++ b/Backend/tests/conftest.py
+@@ -38,6 +38,13 @@ def disable_throttling(monkeypatch):
+ 
+ # Bypass reCAPTCHA for all tests — the real key is set in .env but tests
+ # don't supply captcha tokens, so verify_recaptcha must be a no-op.
++@pytest.fixture(autouse=True)
++def tokens_in_body_for_api_tests(settings):
++    """Most tests log in through the API and read the token from the body.
++    The production default is cookies only (H7); tests/security/test_tokens_in_body.py covers that."""
++    settings.AUTH_TOKENS_IN_BODY = True
++
++
+ @pytest.fixture(autouse=True)
+ def disable_recaptcha(monkeypatch):
+     """Make verify_recaptcha a no-op so registration tests don't need a captcha token"""
+diff --git a/Backend/tests/security/test_open_findings_fixed.py b/Backend/tests/security/test_open_findings_fixed.py
+new file mode 100644
+index 0000000..917ce6e
+--- /dev/null
++++ b/Backend/tests/security/test_open_findings_fixed.py
+@@ -0,0 +1,216 @@
++"""Regression tests for the findings fixed after the sprint 5 review: N2-N5, N8-N11, N16-N18."""
++from datetime import timedelta
++from unittest.mock import MagicMock
++
++import pyotp
++import pytest
++from django.contrib.auth.models import User
++from django.core import mail
++from django.core.files.uploadedfile import SimpleUploadedFile
++from django.utils import timezone
++
++from programs.models import ProgramApplication
++from reports.models import BugReport
++from tests.factories import PASSWORD, client_for, make_company, make_program, make_user
++from users.models import BackupCode, Profile, UserMFA, UserSession
++
++pytestmark = pytest.mark.django_db
++
++
++def enable_mfa(user):
++    secret = pyotp.random_base32()
++    UserMFA.objects.update_or_create(user=user, defaults={"secret": secret, "is_enabled": True})
++    return secret
++
++
++# N2 ---------------------------------------------------------------------------------------------
++def test_N2_mfa_disable_guesses_are_limited():
++    user = make_user("guesser", "Researcher")
++    enable_mfa(user)
++    client = client_for(user)
++    codes = [client.post("/api/users/mfa/disable/", {"code": "000000"}, format="json").status_code for _ in range(8)]
++    assert codes[:5] == [400] * 5 and codes[-1] == 429
++
++
++def test_N2_mfa_confirm_guesses_are_limited():
++    user = make_user("confirmer", "Researcher")
++    client = client_for(user)
++    client.post("/api/users/mfa/setup/")
++    codes = [client.post("/api/users/mfa/confirm/", {"code": "000000"}, format="json").status_code for _ in range(8)]
++    assert codes[-1] == 429
++
++
++# N3 ---------------------------------------------------------------------------------------------
++def test_N3_backup_code_cannot_be_used_twice():
++    user = make_user("backup", "Researcher")
++    code = BackupCode.generate_for_user(user)[0]
++    stale = BackupCode.objects.filter(user=user, used=False)
++    first = list(stale)  # a concurrent request would hold the same unused rows
++    assert BackupCode.use_code(user, code) is True
++    # the second request still sees the row as unused, but the conditional update refuses it
++    from django.contrib.auth.hashers import check_password
++    row = next(bc for bc in first if check_password(BackupCode._digest(code), bc.code_hash))
++    assert BackupCode.objects.filter(pk=row.pk, used=False).update(used=True) == 0
++    assert BackupCode.use_code(user, code) is False
++
++
++# N4 ---------------------------------------------------------------------------------------------
++def test_N4_decided_application_cannot_be_deleted():
++    owner = make_company("acme")
++    researcher = make_user("hunter", "Researcher")
++    program = make_program(owner, scope_type="private", requires_application=True)
++    app = ProgramApplication.objects.create(program=program, researcher=researcher)
++    url = f"/api/programs/{program.id}/applications/{app.id}/"
++    assert client_for(owner).post(f"{url}reject/").status_code == 200
++    assert client_for(researcher).delete(url).status_code == 400
++    assert ProgramApplication.objects.filter(pk=app.pk).exists()
++
++
++def test_N4_pending_application_can_still_be_withdrawn():
++    owner = make_company("acme")
++    researcher = make_user("hunter", "Researcher")
++    program = make_program(owner, scope_type="private", requires_application=True)
++    app = ProgramApplication.objects.create(program=program, researcher=researcher)
++    resp = client_for(researcher).delete(f"/api/programs/{program.id}/applications/{app.id}/")
++    assert resp.status_code == 204
++
++
++# N5 ---------------------------------------------------------------------------------------------
++def test_N5_admin_mail_carries_no_vulnerability_text():
++    from reports.views import BugReportViewSet
++    admin = make_user("boss", "Admin")
++    report = BugReport(title="SQL injection in login", description="SECRET-DETAIL " * 10,
++                       reporter=make_user("hunter", "Researcher"), severity="high")
++    report.id = 1
++    BugReportViewSet().send_submission_notification(report)
++    assert mail.outbox and all("SECRET-DETAIL" not in m.body for m in mail.outbox)
++
++
++# N8 ---------------------------------------------------------------------------------------------
++def test_N8_changed_email_must_be_verified_again():
++    user = make_user("mover", "Researcher")
++    resp = client_for(user).patch("/api/users/profile/", {"email": "new@example.test"}, format="json")
++    assert resp.status_code == 200
++    user.refresh_from_db()
++    assert user.email == "new@example.test"
++    assert Profile.objects.get(user=user).email_verified is False
++
++
++def test_N8_unchanged_email_stays_verified():
++    user = make_user("stayer", "Researcher")
++    client_for(user).patch("/api/users/profile/", {"first_name": "Sam"}, format="json")
++    assert Profile.objects.get(user=user).email_verified is True
++
++
++# N9 ---------------------------------------------------------------------------------------------
++def test_N9_patch_cannot_activate_without_scope():
++    owner = make_company("acme")
++    program = make_program(owner, status="draft", target=None)
++    resp = client_for(owner).patch(f"/api/programs/programs/{program.id}/", {"status": "active"}, format="json")
++    assert resp.status_code == 400
++    program.refresh_from_db()
++    assert program.status == "draft"
++
++
++def test_N9_patch_cannot_activate_for_unverified_company():
++    owner = make_company("acme", verified=False)
++    program = make_program(owner, status="draft")
++    resp = client_for(owner).patch(f"/api/programs/programs/{program.id}/", {"status": "active"}, format="json")
++    assert resp.status_code == 400
++
++
++def test_N9_patch_activates_when_checks_pass():
++    owner = make_company("acme")
++    program = make_program(owner, status="draft")
++    resp = client_for(owner).patch(f"/api/programs/programs/{program.id}/", {"status": "active"}, format="json")
++    assert resp.status_code == 200
++
++
++# N10 --------------------------------------------------------------------------------------------
++def test_N10_banned_unverified_account_stays_banned():
++    user = make_user("banned", "Researcher", verified=False)
++    user.is_active = True
++    user.save()
++    user.is_active = False  # staff deactivate the account
++    user.save()
++    token = Profile.objects.get(user=user).issue_verification_token()
++    resp = client_for(None).get(f"/api/users/verify-email/{token}/")
++    user.refresh_from_db()
++    assert user.is_active is False
++    assert resp.status_code in (200, 400)
++
++
++def test_N10_new_registration_is_still_activated_by_the_link():
++    user = make_user("fresh", "Researcher", verified=False)
++    User.objects.filter(pk=user.pk).update(is_active=False)
++    token = Profile.objects.get(user=user).issue_verification_token()
++    assert client_for(None).get(f"/api/users/verify-email/{token}/").status_code == 200
++    user.refresh_from_db()
++    assert user.is_active is True
++
++
++# N11 --------------------------------------------------------------------------------------------
++def test_N11_csp_header_has_no_literal_nonce_placeholder():
++    resp = client_for(None).get("/api/users/csrf/")
++    csp = resp.headers.get("Content-Security-Policy", "")
++    assert "script-src 'self'" in csp and "{nonce}" not in csp
++
++
++# N16 --------------------------------------------------------------------------------------------
++@pytest.mark.parametrize("password,ok", [("Ab1!xyz9", False), ("Tr1cky-Passw0rd-ok", True), ("Ab1!" + "x" * 200, False)])
++def test_N16_password_length_rules(password, ok):
++    from django.contrib.auth.password_validation import validate_password
++    from django.core.exceptions import ValidationError
++    try:
++        validate_password(password)
++        assert ok
++    except ValidationError:
++        assert not ok
++
++
++# N17 --------------------------------------------------------------------------------------------
++def test_N17_session_ends_after_the_absolute_lifetime(settings):
++    user = make_user("longlived", "Researcher")
++    client = client_for(None)
++    assert client.post("/api/token/", {"username": "longlived", "password": PASSWORD}, format="json").status_code == 200
++    assert client.post("/api/token/refresh/", {}, format="json").status_code == 200
++    UserSession.objects.filter(user=user).update(created_at=timezone.now() - settings.SESSION_ABSOLUTE_LIFETIME - timedelta(days=1))
++    assert client.post("/api/token/refresh/", {}, format="json").status_code == 401
++
++
++# N18 --------------------------------------------------------------------------------------------
++def test_N18_attachments_per_report_are_capped(settings, tmp_path, monkeypatch):
++    settings.MEDIA_ROOT = tmp_path
++    settings.MAX_ATTACHMENTS_PER_REPORT = 2
++    fake = MagicMock()
++    fake.scan_stream.return_value = None
++    monkeypatch.setattr("pyclamd.ClamdNetworkSocket", lambda **kw: fake)
++    owner = make_company("acme")
++    reporter = make_user("hunter", "Researcher")
++    report = BugReport.objects.create(title="Upload target report", description="d" * 60, reporter=reporter,
++                                      program=make_program(owner), affected_url="https://app.example/x")
++    statuses = [
++        client_for(reporter).post(f"/api/reports/{report.id}/upload_attachment/",
++                                  {"file": SimpleUploadedFile(f"n{i}.txt", b"plain notes\n", content_type="text/plain")},
++                                  format="multipart").status_code
++        for i in range(3)
++    ]
++    assert statuses == [201, 201, 400]
++
++
++def test_N18_overlong_steps_are_refused():
++    owner = make_company("acme")
++    program = make_program(owner)
++    resp = client_for(make_user("hunter", "Researcher")).post("/api/reports/", {
++        "title": "A long enough title", "description": "d" * 60, "program": program.id,
++        "affected_url": "https://app.example/x", "steps_to_reproduce": "s" * 6000, "severity": "low",
++    }, format="json")
++    assert resp.status_code == 400 and "steps_to_reproduce" in resp.data
++
++
++# N15 --------------------------------------------------------------------------------------------
++def test_N15_api_responses_are_not_cacheable():
++    user = make_user("reader", "Researcher")
++    resp = client_for(user).get("/api/users/profile/")
++    assert resp.status_code == 200
++    assert "no-store" in resp.headers["Cache-Control"]
+diff --git a/Backend/tests/security/test_tokens_in_body.py b/Backend/tests/security/test_tokens_in_body.py
+index 785e238..376a1b0 100644
+--- a/Backend/tests/security/test_tokens_in_body.py
++++ b/Backend/tests/security/test_tokens_in_body.py
+@@ -15,11 +15,15 @@ def login_and_refresh():
+     return login, refresh
+ 
+ 
+-def test_setting_defaults_to_the_old_behaviour():
+-    assert django_settings.AUTH_TOKENS_IN_BODY is True
++def test_setting_defaults_to_cookies_only(monkeypatch):
++    import importlib
++    from Backend import settings as project_settings
++    monkeypatch.delenv("AUTH_TOKENS_IN_BODY", raising=False)
++    assert importlib.reload(project_settings).AUTH_TOKENS_IN_BODY is False
+ 
+ 
+-def test_tokens_in_body_by_default():
++def test_tokens_in_body_when_enabled(settings):
++    settings.AUTH_TOKENS_IN_BODY = True
+     for resp in login_and_refresh():
+         assert resp.status_code == 200
+         assert {"access", "refresh"} <= set(resp.json())
+diff --git a/Backend/tests/test_findings_register.py b/Backend/tests/test_findings_register.py
+index e8e6d54..3c0398a 100644
+--- a/Backend/tests/test_findings_register.py
++++ b/Backend/tests/test_findings_register.py
+@@ -32,4 +32,4 @@ def test_register_covers_the_audit_ids_once_each():
+ 
+ def test_statuses_are_known():
+     _, rows = load()
+-    assert {row["status"] for row in rows} <= {"fixed (sprint 1)", "fixed (sprint 2/3)", "fixed (sprint 4)", "open", "accepted risk"}
++    assert {row["status"] for row in rows} <= {"fixed (sprint 1)", "fixed (sprint 2/3)", "fixed (sprint 4)", "fixed (sprint 5)", "open", "accepted risk"}
+diff --git a/Backend/users/migrations/0006_profile_account_disabled.py b/Backend/users/migrations/0006_profile_account_disabled.py
+new file mode 100644
+index 0000000..731a4d8
+--- /dev/null
++++ b/Backend/users/migrations/0006_profile_account_disabled.py
+@@ -0,0 +1,14 @@
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [("users", "0005_protect_mfa_data")]
++
++    operations = [
++        migrations.AddField(
++            model_name="profile",
++            name="account_disabled",
++            field=models.BooleanField(default=False),
++        ),
++    ]
+diff --git a/Backend/users/models.py b/Backend/users/models.py
+index 85e88b6..12a2ff1 100644
+--- a/Backend/users/models.py
++++ b/Backend/users/models.py
+@@ -36,6 +36,8 @@ class Profile(models.Model):
+     email_verification_sent_at = models.DateTimeField(blank=True, null=True)
+     # Access tokens issued before this moment are refused (revoke-all, password reset).
+     tokens_valid_after = models.DateTimeField(blank=True, null=True)
++    # N10: set when an account that was active gets deactivated (ban); e-mail verification must not undo it.
++    account_disabled = models.BooleanField(default=False)
+ 
+     def __str__(self):
+         return self.user.username
+@@ -268,10 +270,10 @@ class BackupCode(models.Model):
+         digest = cls._digest(plaintext_code)
+         for bc in cls.objects.filter(user=user, used=False):
+             if check_password(digest, bc.code_hash):
+-                bc.used = True
+-                bc.used_at = timezone.now()
+-                bc.save(update_fields=['used', 'used_at'])
+-                return True
++                # N3: claim the code with a conditional UPDATE so two concurrent requests
++                # cannot both consume it; only the one that flips used=False wins.
++                claimed = cls.objects.filter(pk=bc.pk, used=False).update(used=True, used_at=timezone.now())
++                return claimed == 1
+         return False
+ 
+ 
+diff --git a/Backend/users/serializers.py b/Backend/users/serializers.py
+index 6834981..51234a2 100644
+--- a/Backend/users/serializers.py
++++ b/Backend/users/serializers.py
+@@ -33,6 +33,18 @@ class UserSerializer(serializers.ModelSerializer):
+             raise serializers.ValidationError("This e-mail address cannot be used.")
+         return value
+ 
++    def update(self, instance, validated_data):
++        # N8: a changed address is unverified until its owner clicks the link we send to it.
++        new_email = validated_data.get('email')
++        changed = new_email is not None and new_email.lower() != (instance.email or '').lower()
++        instance = super().update(instance, validated_data)
++        if changed:
++            profile = instance.profile
++            profile.email_verified = False
++            token = profile.issue_verification_token()
++            on_commit(lambda: send_verification(instance, token))
++        return instance
++
+ class UserRegistrationSerializer(serializers.ModelSerializer):
+     # Declared here to drop the default "username already exists" validator (M5).
+     username = serializers.CharField(max_length=150, validators=[UnicodeUsernameValidator()])
+diff --git a/Backend/users/signals.py b/Backend/users/signals.py
+index a1ec0ee..09af056 100644
+--- a/Backend/users/signals.py
++++ b/Backend/users/signals.py
+@@ -1,6 +1,6 @@
+ import logging
+ 
+-from django.db.models.signals import post_save
++from django.db.models.signals import post_save, pre_save
+ from django.dispatch import receiver
+ from django.contrib.auth import get_user_model
+ 
+@@ -17,6 +17,16 @@ try:
+         if created:
+             Profile.objects.create(user=instance)
+ 
++    @receiver(pre_save, sender=User)
++    def remember_deactivation(sender, instance, **kwargs):
++        """N10: an active account that is switched off stays off until staff switch it on again."""
++        if not instance.pk:
++            return
++        before = sender.objects.filter(pk=instance.pk).values_list('is_active', flat=True).first()
++        if before is None or before == instance.is_active:
++            return
++        Profile.objects.filter(user_id=instance.pk).update(account_disabled=not instance.is_active)
++
+ except ImportError:
+     # If users app doesn't exist or doesn't have Profile, do nothing
+     logging.getLogger(__name__).warning("Could not import Profile from users.models")
+diff --git a/Backend/users/throttles.py b/Backend/users/throttles.py
+index a19b99c..385d9c3 100644
+--- a/Backend/users/throttles.py
++++ b/Backend/users/throttles.py
+@@ -19,6 +19,16 @@ class MFAThrottle(SimpleRateThrottle):
+         return self.cache_format % {'scope': self.scope, 'ident': ident}
+ 
+ 
++class MFAManageThrottle(SimpleRateThrottle):
++    """N2: limits code guesses on 2FA confirm/disable per signed-in user (rate: 'mfa')."""
++    scope = 'mfa'
++
++    def get_cache_key(self, request, view):
++        if not request.user or not request.user.is_authenticated:
++            return None
++        return self.cache_format % {'scope': 'mfa_manage', 'ident': request.user.pk}
++
++
+ class RegisterThrottle(UserRateThrottle):
+     scope = 'register'
+ 
+diff --git a/Backend/users/validators.py b/Backend/users/validators.py
+new file mode 100644
+index 0000000..828ee6d
+--- /dev/null
++++ b/Backend/users/validators.py
+@@ -0,0 +1,18 @@
++from django.core.exceptions import ValidationError
++
++
++class MaximumLengthValidator:
++    """N16: refuse very long passwords (hashing cost / denial of service)."""
++
++    def __init__(self, max_length=128):
++        self.max_length = max_length
++
++    def validate(self, password, user=None):
++        if len(password) > self.max_length:
++            raise ValidationError(
++                f"This password is too long. It must contain at most {self.max_length} characters.",
++                code="password_too_long",
++            )
++
++    def get_help_text(self):
++        return f"Your password must contain at most {self.max_length} characters."
+diff --git a/Backend/users/views.py b/Backend/users/views.py
+index e50bfa9..1d3c5a4 100644
+--- a/Backend/users/views.py
++++ b/Backend/users/views.py
+@@ -2,7 +2,7 @@ from datetime import timedelta
+ 
+ from rest_framework import generics, permissions, status
+ from rest_framework.response import Response
+-from rest_framework.decorators import api_view, permission_classes
++from rest_framework.decorators import api_view, permission_classes, throttle_classes
+ from rest_framework.permissions import AllowAny, IsAuthenticated
+ from rest_framework_simplejwt.tokens import RefreshToken
+ from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
+@@ -18,7 +18,7 @@ from django.utils.decorators import method_decorator
+ 
+ from .serializers import UserSerializer, UserRegistrationSerializer, PasswordResetRequestSerializer, PasswordResetConfirmSerializer
+ from .throttles import (
+-    LoginThrottle, MFAThrottle, RegisterThrottle,
++    LoginThrottle, MFAManageThrottle, MFAThrottle, RegisterThrottle,
+     PasswordResetThrottle, PasswordResetEmailThrottle, PasswordResetConfirmThrottle,
+     TokenRefreshThrottle,
+ )
+@@ -254,6 +254,12 @@ class CookieTokenRefreshView(TokenRefreshView):
+ 
+         serializer = self.get_serializer(data=data)
+         try:
++            # N17: rotation must not extend a login forever; after the absolute lifetime, sign in again.
++            started = UserSession.objects.filter(
++                refresh_jti=RefreshToken(data['refresh'], verify=False).get('jti', '')
++            ).values_list('created_at', flat=True).first()
++            if started and timezone.now() - started > settings.SESSION_ABSOLUTE_LIFETIME:
++                raise TokenError('Session expired, please sign in again.')
+             serializer.is_valid(raise_exception=True)
+         except (InvalidToken, TokenError) as exc:
+             audit(request, AuditLog.ACTION_TOKEN_REFRESH_FAILED, success=False, severity=AuditLog.SEVERITY_WARNING)
+@@ -349,10 +355,11 @@ def verify_email(request, token):
+     profile.email_verification_sent_at = None
+     profile.save()
+ 
+-    # Activate the user
++    # Activate the user, unless staff deactivated the account (N10).
+     user = profile.user
+-    user.is_active = True
+-    user.save()
++    if not profile.account_disabled:
++        user.is_active = True
++        user.save()
+     audit(request, AuditLog.ACTION_EMAIL_VERIFIED, user=user, resource=user)
+ 
+     return Response({"detail": "Email verified successfully. You can now log in."})
+@@ -375,7 +382,7 @@ def resend_verification_email(request):
+         profile and profile.email_verification_sent_at
+         and timezone.now() - profile.email_verification_sent_at < timedelta(minutes=2)
+     )
+-    if profile and not profile.email_verified and not recently_sent:
++    if profile and not profile.email_verified and not profile.account_disabled and not recently_sent:
+         send_verification(user, profile.issue_verification_token())
+ 
+     return Response({"detail": "If an account with this email needs verification, an email has been sent."})
+@@ -540,6 +547,7 @@ def mfa_setup(request):
+ 
+ @api_view(['POST'])
+ @permission_classes([IsAuthenticated])
++@throttle_classes([MFAManageThrottle])
+ def mfa_confirm(request):
+     """
+     POST /api/users/mfa/confirm/  { "code": "123456" }
+@@ -572,6 +580,7 @@ def mfa_confirm(request):
+ 
+ @api_view(['POST'])
+ @permission_classes([IsAuthenticated])
++@throttle_classes([MFAManageThrottle])
+ def mfa_disable(request):
+     """
+     POST /api/users/mfa/disable/  { "code": "123456" }
+diff --git a/Frontend/Dockerfile b/Frontend/Dockerfile
+index f077bb9..c372f9c 100644
+--- a/Frontend/Dockerfile
++++ b/Frontend/Dockerfile
+@@ -1,24 +1,36 @@
+-FROM node:22-alpine
+-LABEL authors="kathi"
++# Stages: dev (Vite dev server, used by docker-compose.yml), build (static bundle),
++# prod (default last stage: unprivileged nginx with security headers, N13).
+ 
++FROM node:22-alpine AS base
++LABEL authors="kathi"
+ WORKDIR /app
+-
+-# Copy package files
+ COPY package*.json ./
+-
+-# Install dependencies exactly as locked
+ RUN npm ci
+ 
+-# Copy project files
++# ---- development: hot reload, bind-mounted source ------------------------------------------
++FROM base AS dev
+ COPY . .
+-
+ # Run as the unprivileged user that ships with the image; the dev server writes
+ # its cache below node_modules.
+ RUN chown -R node:node /app
+ USER node
+-
+-# Expose port
+ EXPOSE 3000
++CMD ["npm", "start"]
++
++# ---- build: REACT_APP_* values are baked into the bundle -----------------------------------
++FROM base AS build
++ARG REACT_APP_API_URL=/api
++ARG REACT_APP_RECAPTCHA_SITE_KEY=
++ENV REACT_APP_API_URL=$REACT_APP_API_URL \
++    REACT_APP_RECAPTCHA_SITE_KEY=$REACT_APP_RECAPTCHA_SITE_KEY
++COPY . .
++RUN npm run build
+ 
+-# Start the Vite development server (host/port are set in vite.config.js)
+-CMD ["npm", "start"]
+\ No newline at end of file
++# ---- production: static files, no Node, no root --------------------------------------------
++FROM nginxinc/nginx-unprivileged:1.27-alpine AS prod
++# Rendered with the container's environment at start (API_ORIGIN: extra connect-src for a split API host).
++ENV API_ORIGIN=""
++COPY nginx.conf.template /etc/nginx/templates/default.conf.template
++COPY --from=build /app/build /usr/share/nginx/html
++EXPOSE 8080
++HEALTHCHECK CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1
+diff --git a/Frontend/nginx.conf.template b/Frontend/nginx.conf.template
+new file mode 100644
+index 0000000..d005905
+--- /dev/null
++++ b/Frontend/nginx.conf.template
+@@ -0,0 +1,46 @@
++# Static React app (N13). Single-page routing, cache rules and security headers.
++server {
++    listen 8080;
++    server_name _;
++    root /usr/share/nginx/html;
++    index index.html;
++    server_tokens off;
++
++    gzip on;
++    gzip_types text/css application/javascript application/json image/svg+xml;
++
++    # Same headers on every response, including error pages (always).
++    add_header X-Content-Type-Options "nosniff" always;
++    add_header X-Frame-Options "DENY" always;
++    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
++    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
++    add_header Cross-Origin-Opener-Policy "same-origin-allow-popups" always;
++    add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ${API_ORIGIN}; frame-src https://www.google.com/recaptcha/ https://recaptcha.google.com/recaptcha/; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
++
++    location = /healthz { access_log off; default_type text/plain; return 200 "ok\n"; }
++
++    # Fingerprinted bundle files never change: cache for a year.
++    location /assets/ {
++        expires 1y;
++        add_header Cache-Control "public, immutable";
++        # add_header in a location drops the server-level ones, so repeat them.
++        add_header X-Content-Type-Options "nosniff" always;
++        add_header X-Frame-Options "DENY" always;
++        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
++        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
++        add_header Cross-Origin-Opener-Policy "same-origin-allow-popups" always;
++        try_files $uri =404;
++    }
++
++    # Everything else is the SPA entry point; never cache it so a release shows up at once.
++    location / {
++        add_header Cache-Control "no-cache" always;
++        add_header X-Content-Type-Options "nosniff" always;
++        add_header X-Frame-Options "DENY" always;
++        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
++        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
++        add_header Cross-Origin-Opener-Policy "same-origin-allow-popups" always;
++        add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ${API_ORIGIN}; frame-src https://www.google.com/recaptcha/ https://recaptcha.google.com/recaptcha/; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
++        try_files $uri /index.html;
++    }
++}
+diff --git a/Frontend/src/components/auth/ResetPassword.jsx b/Frontend/src/components/auth/ResetPassword.jsx
+index 4854213..6063a5c 100644
+--- a/Frontend/src/components/auth/ResetPassword.jsx
++++ b/Frontend/src/components/auth/ResetPassword.jsx
+@@ -27,8 +27,8 @@ const ResetPassword = () => {
+     const validatePassword = () => {
+         const newErrors = {};
+ 
+-        if (formData.password.length < 8) {
+-            newErrors.password = 'Password must be at least 8 characters';
++        if (formData.password.length < 12) {
++            newErrors.password = 'Password must be at least 12 characters';
+         }
+ 
+         if (formData.password !== formData.confirmPassword) {
+@@ -74,7 +74,7 @@ const ResetPassword = () => {
+ 
+     const getPasswordStrength = (password) => {
+         if (password.length === 0) return null;
+-        if (password.length < 8) return { text: 'Weak', class: 'strength-weak' };
++        if (password.length < 12) return { text: 'Weak', class: 'strength-weak' };
+         if (password.length < 12) return { text: 'Medium', class: 'strength-medium' };
+         return { text: 'Strong', class: 'strength-strong' };
+     };
+diff --git a/Frontend/src/contexts/AuthContext.jsx b/Frontend/src/contexts/AuthContext.jsx
+index deddfc0..7acfbb4 100644
+--- a/Frontend/src/contexts/AuthContext.jsx
++++ b/Frontend/src/contexts/AuthContext.jsx
+@@ -73,8 +73,14 @@ export const AuthProvider = ({ children }) => {
+             const credentials = { username, password };
+             if (totpCode) credentials.totp_code = totpCode;
+             const tokenResponse = await authAPI.login(credentials);
+-            localStorage.setItem('access_token', tokenResponse.data.access);
+-            localStorage.setItem('refresh_token', tokenResponse.data.refresh);
++            // H7: the backend sends the tokens as HttpOnly cookies only, so JavaScript never holds them.
++            // A legacy backend that still returns them in the body keeps the old behaviour.
++            if (tokenResponse.data?.access) {
++                localStorage.setItem('access_token', tokenResponse.data.access);
++                localStorage.setItem('refresh_token', tokenResponse.data.refresh);
++            } else {
++                localStorage.setItem(COOKIE_SESSION_KEY, '1');
++            }
+ 
+             const profileResponse = await authAPI.getProfile();
+             setUser(profileResponse.data);
+diff --git a/Frontend/src/pages/company/CompanyRegister.jsx b/Frontend/src/pages/company/CompanyRegister.jsx
+index 06df374..c2a721b 100644
+--- a/Frontend/src/pages/company/CompanyRegister.jsx
++++ b/Frontend/src/pages/company/CompanyRegister.jsx
+@@ -59,8 +59,8 @@ const CompanyRegister = () => {
+ 
+         if (!formData.password) {
+             newErrors.password = 'Password is required';
+-        } else if (formData.password.length < 8) {
+-            newErrors.password = 'Password must be at least 8 characters';
++        } else if (formData.password.length < 12) {
++            newErrors.password = 'Password must be at least 12 characters';
+         }
+ 
+         if (formData.password !== formData.confirmPassword) {
+@@ -211,7 +211,7 @@ const CompanyRegister = () => {
+                                     onChange={handleChange}
+                                     className={errors.password ? 'error' : ''}
+                                     disabled={loading}
+-                                    placeholder="Minimum 8 characters"
++                                    placeholder="Minimum 12 characters"
+                                 />
+                                 {errors.password && <div className="error-text">{errors.password}</div>}
+                             </div>
+diff --git a/Frontend/src/pages/researcher/ResearcherRegister.jsx b/Frontend/src/pages/researcher/ResearcherRegister.jsx
+index 06b0a57..047810a 100644
+--- a/Frontend/src/pages/researcher/ResearcherRegister.jsx
++++ b/Frontend/src/pages/researcher/ResearcherRegister.jsx
+@@ -104,8 +104,8 @@ const ResearcherRegister = () => {
+ 
+         if (!formData.password) {
+             newErrors.password = 'Password is required';
+-        } else if (formData.password.length < 8) {
+-            newErrors.password = 'Password must be at least 8 characters';
++        } else if (formData.password.length < 12) {
++            newErrors.password = 'Password must be at least 12 characters';
+         }
+ 
+         if (formData.password !== formData.confirmPassword) {
+@@ -257,7 +257,7 @@ const ResearcherRegister = () => {
+                                     onChange={handleChange}
+                                     className={errors.password ? 'error' : ''}
+                                     disabled={loading}
+-                                    placeholder="Minimum 8 characters"
++                                    placeholder="Minimum 12 characters"
+                                 />
+                                 {errors.password && <div className="error-text">{errors.password}</div>}
+                             </div>
+diff --git a/azure-pipelines.yml b/azure-pipelines.yml
+index 891c241..17b80d1 100644
+--- a/azure-pipelines.yml
++++ b/azure-pipelines.yml
+@@ -115,7 +115,8 @@ stages:
+     - script: |
+         echo "DJANGO_SECRET_KEY=ci-only-not-secret" > .env
+         docker compose build backend frontend
+-      displayName: Build Docker images
++        docker build --target prod Frontend
++      displayName: Build Docker images (dev stack + production frontend image)
+ 
+ - stage: DeployStaging
+   displayName: Deploy to staging
+diff --git a/deploy/docker-compose.prod.yml b/deploy/docker-compose.prod.yml
+index c7e99e8..283ae23 100644
+--- a/deploy/docker-compose.prod.yml
++++ b/deploy/docker-compose.prod.yml
+@@ -28,6 +28,11 @@ services:
+     image: ${REGISTRY:-registry.example.com}/bugbounty-frontend:${IMAGE_TAG:?set IMAGE_TAG}
+     build: !reset null
+     volumes: !reset []
++    # The production image is nginx (unprivileged, port 8080), not the Vite dev server (N13).
++    ports: !override
++      - "3000:8080"
++    environment: !override
++      - API_ORIGIN=${API_ORIGIN:-}
+     restart: unless-stopped
+   redis:
+     # Production: more headroom, survives host reboots like the other services.
+diff --git a/docker-compose.yml b/docker-compose.yml
+index ea86c89..93cbff4 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -65,7 +65,7 @@ services:
+       - POSTGRES_DB=${POSTGRES_DB:-bug_bounty_db}
+       - RECAPTCHA_SECRET_KEY=${RECAPTCHA_SECRET_KEY:-}
+       - RECAPTCHA_REQUIRED=${RECAPTCHA_REQUIRED:-False}
+-      - AUTH_TOKENS_IN_BODY=${AUTH_TOKENS_IN_BODY:-True}
++      - AUTH_TOKENS_IN_BODY=${AUTH_TOKENS_IN_BODY:-False}
+       # Throttle overrides (secure defaults 3/min & 2/min apply when unset)
+       - LOGIN_THROTTLE_RATE=${LOGIN_THROTTLE_RATE:-3/min}
+       - REGISTER_THROTTLE_RATE=${REGISTER_THROTTLE_RATE:-2/min}
+@@ -86,6 +86,7 @@ services:
+     build: 
+       context: ./Frontend
+       dockerfile: Dockerfile
++      target: dev   # production images use the default (nginx) stage, see Frontend/Dockerfile
+     container_name: bugbounty-frontend
+     ports:
+       - "3000:3000"
+diff --git a/docs/DEPLOYMENT_CHECKLIST.md b/docs/DEPLOYMENT_CHECKLIST.md
+index eeb233f..f5afa47 100644
+--- a/docs/DEPLOYMENT_CHECKLIST.md
++++ b/docs/DEPLOYMENT_CHECKLIST.md
+@@ -4,7 +4,7 @@ Work Items **#427 Deployment checklist & validation**, **#428 Production deploym
+ Autor: Ali-Cem Kiziltan · Stand: 02.11.2026 · Automatisierung: `deploy/deploy.sh`, `azure-pipelines.yml`
+ 
+ ## A. Vor dem Deployment (#427)
+-- [ ] Alle Tests grün (`./run_tests.sh`, aktuell 689 Backend-Tests)
++- [ ] Alle Tests grün (`./run_tests.sh`, aktuell 1351 Backend-Tests)
+ - [ ] Frontend baut ohne Fehler (`npm run build`)
+ - [ ] CI-Pipeline auf dem Release-Commit grün
+ - [ ] `DJANGO_DEBUG=False`, `ALLOWED_HOSTS`, HTTPS-Variablen in der Ziel-`.env` gesetzt
+@@ -41,3 +41,10 @@ ssh <server>
+ cd /opt/bugbounty
+ IMAGE_TAG=<vorheriger-tag> docker compose up -d --no-deps backend frontend
+ ```
++
++## Hinweise zum Frontend-Image (N13)
++- `Frontend/Dockerfile` hat drei Stufen: `dev` (Vite, nur `docker-compose.yml`), `build`, `prod` (nginx, Standard).
++- Das Produktions-Image hört auf Port 8080 (`deploy/docker-compose.prod.yml` mappt 3000→8080) und enthält keine Node-Laufzeit.
++- Build-Argument `REACT_APP_API_URL` (Standard `/api`): Der vorgeschaltete Reverse-Proxy muss `/api/` an das Backend leiten, damit die
++  SameSite=Strict-Cookies funktionieren. Liegt die API auf einem anderen Host, `API_ORIGIN=https://api.example.org` setzen (erweitert `connect-src`).
++- `AUTH_TOKENS_IN_BODY` ist jetzt standardmäßig `False` (H7); `SESSION_ABSOLUTE_LIFETIME_DAYS` (Standard 30) begrenzt Logins (N17).
+diff --git a/docs/PRESENTATION_OUTLINE.md b/docs/PRESENTATION_OUTLINE.md
+index 6f3c477..af391dd 100644
+--- a/docs/PRESENTATION_OUTLINE.md
++++ b/docs/PRESENTATION_OUTLINE.md
+@@ -9,7 +9,7 @@ Autor: Ali-Cem Kiziltan · Stand: 02.11.2026 · ca. 12–14 Folien, 10–12 Minu
+ 4. **Rollen & RBAC** – Researcher, Company/ProgramOwner, Triager, Admin
+ 5. **Architektur** – React-Frontend, Django/DRF-Backend, PostgreSQL, ClamAV, Docker
+ 6. **Workflow** – Report-Lebenszyklus über den Zustandsautomaten (open → triaged → accepted/rejected → resolved)
+-7. **Sicherheit der Plattform** – 2FA, JWT-Cookies, Rate-Limits, CSP, Audit-Log, EXIF-Stripping, 689 Tests
++7. **Sicherheit der Plattform** – 2FA, JWT-Cookies, Rate-Limits, CSP, Audit-Log, EXIF-Stripping, 1351 Tests
+ 8. **Analytics-Dashboard** – Trends, Severity, Top-Forscher (Screenshot)
+ 9. **Übungsziele** – zwei absichtlich verwundbare Apps (Web-Shop + TechFlow-API mit 6 Lücken)
+ 10. **CI/CD** – Azure Pipelines: Test → Staging → Production mit Approval
+diff --git a/docs/compliance/FINDINGS_REGISTER.md b/docs/compliance/FINDINGS_REGISTER.md
+index 446ae04..236dfb5 100644
+--- a/docs/compliance/FINDINGS_REGISTER.md
++++ b/docs/compliance/FINDINGS_REGISTER.md
+@@ -20,7 +20,7 @@ gaps (missing process, document or feature; listed separately and not scored).
+ | H4 | Django admin login does not ask for a TOTP code | Backend/admin_site.py | fixed (sprint 2/3) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H` | 8.1 | High | test_password_only_gives_no_admin_access |
+ | H5 | Revoking a session does not invalidate its tokens | users/views.py | fixed (sprint 2/3) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:N` | 7.4 | High | test_revoke_all_kills_old_access_and_refresh_tokens |
+ | H6 | Login re-activated banned users | users/views.py | fixed (sprint 1) | `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N` | 8.1 | High | test_H6_banned_user_cannot_log_in_and_stays_inactive |
+-| H7 | Access and refresh tokens returned in response bodies | users/views.py | open | `CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:H/A:N` | 6.8 | Medium | Backend/users/views.py:215 |
++| H7 | Access and refresh tokens returned in response bodies | users/views.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:H/A:N` | 6.8 | Medium | test_tokens_not_in_body_when_disabled; default now AUTH_TOKENS_IN_BODY=False, React login uses cookies |
+ | H8 | Any company could add scope to another program | programs/views.py | fixed (sprint 1) | `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:H/A:N` | 6.5 | Medium | test_H8_company_cannot_add_scope_to_other_companys_program |
+ | H9 | Hardcoded SECRET_KEY fallback and shared demo TOTP secret (history still holds them) | Backend/settings.py | fixed (sprint 1) | `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N` | 9.1 | Critical | Backend/Backend/settings.py:44 |
+ | H10 | PostgreSQL and ClamAV ports published on the host | docker-compose.yml | fixed (sprint 1) | `CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H` | 8.8 | High | docker-compose.yml:11 |
+@@ -53,23 +53,23 @@ gaps (missing process, document or feature; listed separately and not scored).
+ | T2 | File extension and detected MIME type not cross-checked (test finding) | reports/validators.py | fixed (sprint 2/3) | `CVSS:3.1/AV:N/AC:L/PR:L/UI:R/S:U/C:N/I:L/A:N` | 3.5 | Low | test_extension_and_detected_mime_must_agree |
+ | T3 | Login by e-mail address fails (test finding) | users/views.py | fixed (sprint 2/3) | `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L` | 5.3 | Medium | test_login_by_email |
+ | N1 | Invitee can move their accepted private-program invitation to any researcher | programs/views.py | fixed (sprint 4) | `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:L/A:N` | 7.1 | High | test_invitee_cannot_reassign_invitation |
+-| N2 | 2FA confirm and disable have no attempt limit | users/views.py | open | `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:H/A:N` | 5.3 | Medium | Backend/users/views.py:582 |
+-| N3 | Backup code can be consumed twice by concurrent requests | users/models.py | open | `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:L/A:N` | 4.2 | Medium | Backend/users/models.py:257 |
+-| N4 | Researcher can delete a rejected application and apply again | programs/views.py | open | `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N` | 4.3 | Medium | Backend/programs/views.py:458 |
+-| N5 | New-report e-mail to admins contains a plain-text excerpt of the vulnerability | reports/views.py | open | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N` | 3.7 | Low | Backend/reports/views.py:281 |
++| N2 | 2FA confirm and disable have no attempt limit | users/views.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:H/A:N` | 5.3 | Medium | test_N2_mfa_disable_guesses_are_limited |
++| N3 | Backup code can be consumed twice by concurrent requests | users/models.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:L/A:N` | 4.2 | Medium | test_N3_backup_code_cannot_be_used_twice |
++| N4 | Researcher can delete a rejected application and apply again | programs/views.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N` | 4.3 | Medium | test_N4_decided_application_cannot_be_deleted |
++| N5 | New-report e-mail to admins contains a plain-text excerpt of the vulnerability | reports/views.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N` | 3.7 | Low | test_N5_admin_mail_carries_no_vulnerability_text |
+ | N6 | Rate limits are not enforced while Redis is down | Backend/settings.py | accepted risk | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N` | 3.7 | Low | Backend/Backend/settings.py:309 |
+ | N7 | Django admin password step has no attempt limit or lockout | Backend/admin_site.py | fixed (sprint 4) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H` | 8.1 | High | test_account_is_locked_after_the_threshold |
+-| N8 | Profile e-mail can be changed without verification, allowing an address to be pre-claimed for OAuth linking | users/serializers.py | open | `CVSS:3.1/AV:N/AC:H/PR:L/UI:R/S:U/C:H/I:H/A:N` | 6.4 | Medium | Backend/users/serializers.py:31 |
+-| N9 | PATCH status=active skips the activation checks (verified company, in-scope target) | programs/serializers.py | open | `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N` | 4.3 | Medium | Backend/programs/serializers.py:222 |
+-| N10 | Deactivated account that never verified its e-mail can reactivate itself | users/views.py | open | `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:L/A:N` | 4.2 | Medium | Backend/users/views.py:370 |
+-| N11 | Content-Security-Policy sends the literal text nonce-{nonce} | Backend/settings.py | open | `CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:N/I:L/A:N` | 3.1 | Low | Backend/Backend/settings.py:486 |
+-| N12 | Frontend dependencies have published advisories (npm audit) | Frontend/package.json | open | `CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:L/A:N` | 5.9 | Medium | npm audit --omit=dev: 3 critical, 39 high |
+-| N13 | Frontend image serves the development server without security headers | Frontend/Dockerfile | open | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:N` | 4.8 | Medium | Frontend/Dockerfile:27 |
++| N8 | Profile e-mail can be changed without verification, allowing an address to be pre-claimed for OAuth linking | users/serializers.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:L/UI:R/S:U/C:H/I:H/A:N` | 6.4 | Medium | test_N8_changed_email_must_be_verified_again |
++| N9 | PATCH status=active skips the activation checks (verified company, in-scope target) | programs/serializers.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:N` | 4.3 | Medium | test_N9_patch_cannot_activate_without_scope |
++| N10 | Deactivated account that never verified its e-mail can reactivate itself | users/views.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:L/A:N` | 4.2 | Medium | test_N10_banned_unverified_account_stays_banned |
++| N11 | Content-Security-Policy sends the literal text nonce-{nonce} | Backend/settings.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:N/I:L/A:N` | 3.1 | Low | test_N11_csp_header_has_no_literal_nonce_placeholder |
++| N12 | Frontend dependencies have published advisories (npm audit) | Frontend/package.json | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:L/A:N` | 5.9 | Medium | npm audit: 0 vulnerabilities (react-scripts replaced by Vite) |
++| N13 | Frontend image serves the development server without security headers | Frontend/Dockerfile | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:N` | 4.8 | Medium | Frontend/Dockerfile prod stage (nginx-unprivileged) + nginx.conf.template; headers checked with nginx |
+ | N14 | Superuser outside the Admin and Triager groups logs in to the API without 2FA | users/views.py | fixed (sprint 4) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H` | 8.1 | High | test_without_2fa_the_login_is_refused |
+-| N15 | API responses with personal or vulnerability data carry no Cache-Control header | Backend/settings.py | open | `CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N` | 3.1 | Low | no Cache-Control on GET /api/users/profile/ |
+-| N16 | Passwords of 8 characters are accepted and there is no maximum length | Backend/settings.py | open | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N` | 3.7 | Low | Backend/Backend/settings.py:411 |
+-| N17 | A refreshed login session has no absolute lifetime | Backend/settings.py | open | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:N` | 4.8 | Medium | Backend/Backend/settings.py:192 |
+-| N18 | No storage limit: attachments per report and some report text fields are unbounded | reports/serializers.py | open | `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:N/A:L` | 3.1 | Low | Backend/reports/views.py:416 |
++| N15 | API responses with personal or vulnerability data carry no Cache-Control header | Backend/settings.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N` | 3.1 | Low | test_N15_api_responses_are_not_cacheable |
++| N16 | Passwords of 8 characters are accepted and there is no maximum length | Backend/settings.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N` | 3.7 | Low | test_N16_password_length_rules |
++| N17 | A refreshed login session has no absolute lifetime | Backend/settings.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:N` | 4.8 | Medium | test_N17_session_ends_after_the_absolute_lifetime |
++| N18 | No storage limit: attachments per report and some report text fields are unbounded | reports/serializers.py | fixed (sprint 5) | `CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:N/A:L` | 3.1 | Low | test_N18_attachments_per_report_are_capped |
+ 
+ ## Notes
+ 
+diff --git a/docs/devops/CI_CD_PLAN.md b/docs/devops/CI_CD_PLAN.md
+index 49e30bb..787abee 100644
+--- a/docs/devops/CI_CD_PLAN.md
++++ b/docs/devops/CI_CD_PLAN.md
+@@ -11,7 +11,7 @@ Umsetzung: #420 CI/CD pipeline implementation, #421 Workflows, #422 Production d
+ | Branches | `main` (Default, Stand 03/2026), `dev` (Stand 06/2026), Sprint-Branch `p-sprint_2` (aktuell) |
+ | Backend | Django 5.2 / DRF, Python 3.12, PostgreSQL 15, ClamAV |
+ | Frontend | React 19 mit react-scripts 5 (CRA), Node 18 |
+-| Tests | 689 Backend-Tests (pytest, SQLite über `Backend.test_settings`), Laufzeit ca. 6 s |
++| Tests | 1351 Backend-Tests (pytest, SQLite über `Backend.test_settings`), Laufzeit ca. 6 s |
+ | Build/Run | `docker compose up --build`, kein automatisierter Build, kein Deployment |
+ 
+ ## 2. Tool-Entscheidung
+diff --git a/e2e/conftest.py b/e2e/conftest.py
+index a317093..358e036 100644
+--- a/e2e/conftest.py
++++ b/e2e/conftest.py
+@@ -70,7 +70,8 @@ class Api:
+             body["totp_code"] = totp_code(username, self.accounts["triager_totp_secret"])
+         resp = requests.post(f"{API_URL}/token/", json=body, timeout=10)
+         resp.raise_for_status()
+-        self._tokens[username] = resp.json()["access"]
++        # Tokens are HttpOnly cookies only (H7); the bb_access cookie holds the same JWT.
++        self._tokens[username] = resp.cookies["bb_access"] if "bb_access" in resp.cookies else resp.json()["access"]
+         return self._tokens[username]
+ 
+     def get(self, username, path):
